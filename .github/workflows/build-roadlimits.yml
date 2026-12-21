@@ -59,11 +59,10 @@ jobs:
         run: |
           INDEX=$(find index -name index.json 2>/dev/null | head -n 1)
           [ -n "$INDEX" ] || { echo "no runner could reach Geofabrik"; exit 1; }
-          # Every road-limit release, and the names already published on them.
           gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^roadlimits-' > tags.txt || true
-          : > published.txt
+          mkdir -p entries
           while read -r tag; do
-            gh release view "$tag" --json assets --jq '.assets[].name' >> published.txt
+            gh release download "$tag" --pattern 'entry-*.json' --dir entries --clobber
           done < tags.txt
           # Build into the newest release that has room (GitHub allows 1000 assets per release).
           TAG=""
@@ -77,7 +76,7 @@ jobs:
             gh release create "$TAG" --title "Road limits $TAG" --notes "ODbL data © OpenStreetMap contributors. https://www.openstreetmap.org/copyright"
           fi
           echo "build release: $TAG"
-          MATRIX=$(python3 tools/list_regions.py --index "$INDEX" --done published.txt --offset "$OFFSET" --count "$COUNT")
+          MATRIX=$(python3 tools/list_regions.py --index "$INDEX" --entries entries --offset "$OFFSET" --count "$COUNT")
           MATRIX=$(echo "$MATRIX" | python3 -c "import json,sys; d=json.load(sys.stdin); [x.update(tag='$TAG') for x in d['include']]; print(json.dumps(d))")
           COUNT_OUT=$(echo "$MATRIX" | python3 -c "import json,sys; print(len(json.load(sys.stdin)['include']))")
           echo "$COUNT_OUT regions in this run"
@@ -152,7 +151,7 @@ jobs:
           for f in /mnt/work/${{ matrix.id }}.sqlite /mnt/work/${{ matrix.id }}-r*c*.sqlite; do
             [ -f "$f" ] || continue
             name=$(basename "$f" .sqlite)
-            python3 tools/make_entry.py "$f" --url "https://github.com/${{ github.repository }}/releases/download/${{ matrix.tag }}/$name.sqlite" --out "/mnt/work/entry-$name.json"
+            python3 tools/make_entry.py "$f" --url "https://github.com/${{ github.repository }}/releases/download/${{ matrix.tag }}/$name.sqlite" --out "/mnt/work/entry-$name.json" --source-modified "${{ matrix.modified }}"
           done
       - name: Publish
         env:
