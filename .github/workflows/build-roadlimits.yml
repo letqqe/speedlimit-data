@@ -200,4 +200,5 @@ jobs:
       - name: Start the next attempt on new runners
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: gh workflow run build-roadlimits.yml --ref main -f offset=0 -f count=256 -f attempt=$(( ${{ inputs.attempt || 1 }} + 1 ))
