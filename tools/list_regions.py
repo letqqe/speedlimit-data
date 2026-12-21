@@ -1,42 +1,56 @@
 #!/usr/bin/env python3
-"""Print a GitHub Actions matrix ({"include": [...]}) of leaf Geofabrik regions with a PBF file.
+"""Print a GitHub Actions matrix ({"include": [...]}) of Geofabrik regions to build now.
 
 Leaf = a region no other region lists as its parent. Regions whose PBF is larger than
-MAX_BYTES (40 GB, bigger than the runner's scratch disk) are skipped (they cannot be processed on a free runner or stored under GitHub's
-2 GB per-file limit); each skip is printed to stderr.
-Usage: list_regions.py --index index-v1.json --offset 0 --count 256
+MAX_BYTES (40 GB, bigger than the runner's scratch disk) are skipped; each skip is printed
+to stderr. A region is built when it has no entry yet, or when its entry is at least
+MAX_AGE old and Geofabrik's Last-Modified differs from the one it was built from. The
+oldest builds go first, and one run downloads at most BUDGET_BYTES, because Geofabrik
+refuses addresses that download too much.
+Usage: list_regions.py --index index-v1.json --entries DIR --offset 0 --count 256
 """
 import argparse
+import glob
 import json
+import os
 import re
 import sys
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 MAX_BYTES = 40 * 1024**3
+BUDGET_BYTES = 50 * 1024**3
+MAX_AGE = 7 * 86400
 
 
-def size_of(url):
+def head(url):
+    """Size and Last-Modified of a Geofabrik file; (0, "") when the request fails."""
     req = urllib.request.Request(url, method="HEAD")
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            return int(r.headers.get("Content-Length") or 0)
+            return int(r.headers.get("Content-Length") or 0), r.headers.get("Last-Modified") or ""
     except Exception:
-        return 0  # unknown size: keep it, the build step will report any real failure
+        return 0, ""
+
+
+def load_entries(directory):
+    by_region = {}
+    for path in glob.glob(os.path.join(directory, "entry-*.json")):
+        name = os.path.basename(path)[len("entry-"):-len(".json")]
+        region = re.sub(r"-r\d+c\d+$", "", name)
+        with open(path, encoding="utf-8") as f:
+            by_region.setdefault(region, []).append(json.load(f))
+    return by_region
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--index", required=True, help="Geofabrik index-v1.json file")
+    ap.add_argument("--entries", required=True, help="directory with the entry-*.json files of every release")
     ap.add_argument("--offset", type=int, default=0)
     ap.add_argument("--count", type=int, default=256)
-    ap.add_argument("--done", help="file with release asset names; regions already published are skipped")
     args = ap.parse_args()
-
-    done_names = set()
-    if args.done:
-        with open(args.done, encoding="utf-8") as f:
-            done_names = {line.strip() for line in f if line.strip()}
 
     with open(args.index, encoding="utf-8") as f:
         feats = json.load(f)["features"]
@@ -46,32 +60,41 @@ def main():
         p = f["properties"]
         pbf = (p.get("urls") or {}).get("pbf")
         if pbf and p["id"] not in parents:
-            # IDs are used as file names and as app keys, so "us/alabama" becomes "us-alabama".
             leaves.append({"id": p["id"].replace("/", "-"), "url": pbf})
     leaves.sort(key=lambda x: x["id"])
 
-    def published(region_id):
-        # a region is done when its entry is on the release, unsplit or as grid cells
-        if f"entry-{region_id}.json" in done_names:
-            return True
-        pat = re.compile(rf"entry-{re.escape(region_id)}-r\d+c\d+\.json")
-        return any(pat.fullmatch(n) for n in done_names)
-
-    pending = [x for x in leaves if not published(x["id"])]
-    print(f"{len(leaves)} regions, {len(leaves) - len(pending)} already published", file=sys.stderr)
-
+    entries = load_entries(args.entries)
     with ThreadPoolExecutor(max_workers=16) as ex:
-        sizes = list(ex.map(lambda x: size_of(x["url"]), pending))
-    todo = []
-    for leaf, size in zip(pending, sizes):
+        heads = list(ex.map(lambda x: head(x["url"]), leaves))
+
+    now = time.time()
+    candidates = []
+    for leaf, (size, modified) in zip(leaves, heads):
         if size > MAX_BYTES:
             print(f"skip {leaf['id']}: {size / 1024**3:.1f} GB", file=sys.stderr)
+            continue
+        mine = entries.get(leaf["id"])
+        if not mine:
+            built = 0
+            need = True
         else:
-            todo.append(leaf)
+            built = min(e.get("built_at", 0) for e in mine)
+            changed = any(e.get("source_modified") != modified for e in mine)
+            need = now - built >= MAX_AGE and (changed or not modified)
+        if need:
+            candidates.append((built, leaf, size, modified))
 
-    print(f"{len(todo)} to build", file=sys.stderr)
+    candidates.sort(key=lambda c: (c[0], c[1]["id"]))
+    todo, total = [], 0
+    for built, leaf, size, modified in candidates:
+        if todo and total + size > BUDGET_BYTES:
+            break
+        total += size
+        todo.append({"id": leaf["id"], "url": leaf["url"], "modified": modified})
+
     chunk = todo[args.offset:args.offset + args.count]
-    print(f"this run: {len(chunk)}", file=sys.stderr)
+    print(f"{len(leaves)} regions, {len(candidates)} to refresh, {len(todo)} within budget, "
+          f"this run: {len(chunk)}", file=sys.stderr)
     print(json.dumps({"include": chunk}))
 
 
